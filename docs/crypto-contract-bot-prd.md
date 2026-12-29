@@ -3,11 +3,18 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | 可调参合约交易机器人（移动端常驻 + 云端可迁移）需求文档 |
-| 版本 | v1.0（需求基线） |
+| 版本 | **v1.1**（口径变更版，替代 v1.0） |
 | 状态 | 待评审 |
 | 适用范围 | 移动端 App（Android 为主）+ 可迁移云端运行服务 |
 | 交易所 | OKX（欧易）V5 API：实盘 + 模拟盘（Demo Trading） |
 | 策略基线 | ETH/USDT 永续 · 15m · EMA25/99 交叉 · 反向交叉反手 |
+
+### 变更记录
+
+| 版本 | 变更 | 依据 |
+| --- | --- | --- |
+| v1.0 | 首版，假设"仓位"= 名义价值 | 初稿 |
+| v1.1 | **"仓位"口径确认为保证金占用（margin）**；引入基础杠杆参数；重算仓位/达标/杠杆公式；Q2、Q3 由设计方决策并固定 | 用户确认 Q1 = 保证金；Q2/Q3 交由设计方定 |
 
 ---
 
@@ -42,22 +49,22 @@
 
 ---
 
-## 二、术语与口径定义（重要）
-
-策略描述中存在若干易歧义表述，本文档统一口径如下（标 ⚠ 的为**待用户确认项**，见 §17）。
+## 二、术语与口径定义（v1.1 已定稿）
 
 | 术语 | 定义 |
 | --- | --- |
 | 信号 K 线 | 已 `confirm` 的 15m K 线（OKX WS `candle15m` 的确认推送 / REST 返回的倒数第二根） |
 | 成交时点 | 信号 K 线收盘后立即以市价单成交，视作"下一根开盘成交" |
-| 仓位（position notional） | **名义价值（USDT）**，非保证金占用。默认基础仓位 10,000 USDT 名义价值 ⚠Q1 |
+| **仓位（margin）** | **保证金占用（USDT）**，默认基础仓位 10,000 USDT。**已确认为保证金口径，非名义价值** |
+| 名义价值（notional） | `N = 保证金 × 杠杆`，实际下单张数按 N 换算 |
 | 权益（equity） | OKX 子账户 USDT 总权益（含未实现盈亏），每根 K 线收盘采样一次 |
 | 峰值权益（peak equity） | 自策略首次启动以来权益的历史最大值，**只增不减、永不重置** |
 | 一笔交易（trade） | 一段连续持仓：从开仓到完全平仓（含反手时的旧仓结算） |
-| 达标（target hit） | 该笔 `净收益 ≥ 目标收益率 × 开仓名义价值`，默认 7% |
+| 达标（target hit） | 该笔 `净收益 ≥ 目标收益率 × 开仓保证金占用`，默认 7% × margin |
 | 净收益 | 已实现盈亏 − 双边手续费 − 期间资金费（正负均计入） |
 | 连续未达标笔数 `failStreak` | 连续 N 笔未达标；任一笔记达标立即归零 |
-| 杠杆 | `名义价值 / 权益`，上限 30x，超出则**缩减名义价值**而非超限下单 |
+| 基础杠杆 `leverage0` | 基础仓位对应的杠杆，默认 3x（新增参数，见 §6.2 #8） |
+| 杠杆 L | `L = leverage0 × mult`，上限 30x；L 同时决定名义价值与强平距离 |
 | 交叉事件 | EMA25 与 EMA99 发生一次方向穿越（金叉/死叉各计 1 次） |
 
 ---
@@ -143,9 +150,9 @@ flowchart TB
 | 模块 | 职责 | 关键约束 |
 | --- | --- | --- |
 | 行情层 | 订阅 `candle15m`，维护收盘 K 线序列，校验连续性 | 只允许 `confirm=true`；缺口用 REST 补齐 |
-| 策略核心 | EMA 计算、交叉判定、状态机推进、仓位决策 | **纯函数**：`(state, closedBar) → (newState, intent)`；不读时钟、不发网络 |
-| 风控闸门 | 杠杆钳制、下单前自检、熔断、最大回撤 | 任何 intent 必须过闸；拒绝即记录 |
-| 执行层 | 生成 `clOrdId`、下单、查单、成交回填、持仓对账 | 幂等；同一信号 K 线最多一次下单 |
+| 策略核心 | EMA 计算、交叉判定、状态机推进、仓位决策 | **纯函数**：`(state, closedBar, equity) → (newState, intent)`；不读时钟、不发网络 |
+| 风控闸门 | 杠杆钳制、保证金使用率钳制、下单前自检、熔断 | 任何 intent 必须过闸；拒绝即记录 |
+| 执行层 | 生成 `clOrdId`、设置杠杆、下单、查单、成交回填、持仓对账 | 幂等；同一信号 K 线最多一次下单 |
 | 状态存储 | 事件日志（append-only）+ 每根 K 线快照 | 崩溃后 = 快照 + 重放 |
 | 运行时守护 | 前台通知、唤醒锁、开机自启、崩溃重启、时钟漂移检测 | 掉线/被杀需可观测 |
 | 展示层 | 参数配置、运行看板、交易明细、日志导出 | 只读呈现，不直接下单 |
@@ -189,7 +196,7 @@ stateDiagram-v2
   FLAT --> LONG: 金叉 且 skipRemaining==0
   FLAT --> FLAT: 交叉事件 且 skipRemaining>0（skipRemaining--）
   LONG --> SHORT: 死叉 且 未达标
-  LONG --> COOLDOWN: 死叉 且 达标（反手改为空仓，skipRemaining=20）
+  LONG --> COOLDOWN: 死叉 且 达标（不反手，空仓，skipRemaining=20）
   SHORT --> LONG: 金叉 且 未达标
   SHORT --> COOLDOWN: 金叉 且 达标（空仓，skipRemaining=20）
   COOLDOWN --> FLAT: skipRemaining 递减至 0
@@ -199,68 +206,104 @@ stateDiagram-v2
   HALTED --> FLAT: 用户恢复（不自动恢复）
 ```
 
-> ⚠Q2 说明：`达标 → 空仓 + 跳过 20 次交叉` 是对"达标后仓位回基础值，空仓跳过 20 次交叉"的实现解读。若用户本意为"达标后立即反手、仅在空仓期间跳过 20 次交叉"，则 COOLDOWN 分支改为直接反手，需确认。
+> **Q2 已定稿（设计方决策）**：达标后**不反手，直接空仓**，并跳过接下来 20 次交叉事件。
+> 理由：①与"达标后仓位回基础值"这一"归零重启"语义一致；②跳过机制避免了高杠杆刚获利就立刻满杠杆反手、把利润一次性吐回；③"空仓"只有在达标分支才可能出现，否则状态机永远是满仓双向，与用户表述的"空仓跳过"自相矛盾。
 
 ### 5.3 仓位计算（每笔开仓前执行）
 
+**口径：仓位 = 保证金占用。凡"仓位 +50%"落地为"名义敞口 +50%"。**
+
 ```text
+输入：equity(权益)、peakEquity(峰值权益)、failStreak、参数
+
 // 1) 仓位乘数（加仓阶梯）
-mult = 1 + 0.5 * floor(failStreak / 4)        // 1.0 → 1.5 → 2.0 → 2.5 …
-mult = min(mult, maxMult)                      // 默认 3.0（⚠Q3）
+mult = 1 + addStepRatio * floor(failStreak / addTriggerCount)   // 1.0 → 1.5 → 2.0 → 2.5 …
+mult = min(mult, maxMult)                                       // 默认 10（= leverageCap / leverage0）
 
-// 2) 基础仓位（峰值权益阶梯）
-tier = floor(max(0, peakEquity - initialCapital) / 10000)
-base = 10000 + 4000 * tier                     // 10,000 → 14,000 → 18,000 …
+// 2) 基础保证金（峰值权益阶梯，单位 USDT 保证金）
+tier       = floor(max(0, peakEquity - initialCapital) / equityStep)
+baseMargin = baseMargin0 + baseMarginStep * tier                // 10,000 → 14,000 → 18,000 …
 
-// 3) 目标名义价值（含杠杆上限钳制）
-rawNotional   = base * mult
-cappedNotional = min(rawNotional, equity * leverageCap)   // leverageCap 默认 30
-notional      = max(cappedNotional, minOrderNotional)     // 受最小下单量约束
+// 3) 目标保证金 与 实际可占用保证金
+M_target = baseMargin * mult
+M_eff    = min(M_target, equity * marginUsageCap)               // marginUsageCap 默认 100%
+if M_eff < M_target: emit(MARGIN_CLAMPED, M_target, M_eff)
 
-// 4) 合约张数（参数以 /public/instruments 实时返回为准）
-contracts = floor(notional / (markPrice * ctVal) / lotSz) * lotSz
+// 4) 杠杆（加仓的真实放大器）
+L = min(leverage0 * mult, leverageCap)                          // 默认 3*mult，上限 30
+if leverage0 * mult > leverageCap: emit(LEVERAGE_CLAMPED, L)
+
+// 5) 名义价值与张数
+N         = M_eff * L
+contracts = floor(N / (markPx * ctVal) / lotSz) * lotSz
 contracts = clamp(contracts, minSz, maxMktSz)
+if contracts == 0: emit(SIGNAL_SKIPPED_BELOW_MIN_SIZE) → 跳过该信号
 
-// 5) 设置杠杆（逐仓，两位小数），再下单
-needLever = ceil(notional / equity * 100) / 100
-setLeverage(instrument, clamp(needLever, 1, 30), marginMode = isolated)
+// 6) 设置杠杆并下单（逐仓）
+setLeverage(instId, L, marginMode = isolated)   // 精度以 /account/leverage-info 为准
+placeMarketOrder(side, contracts, tdMode = isolated)
 ```
 
-- 若 `contracts` 因精度归零，则跳过该信号并记 `SIGNAL_SKIPPED_BELOW_MIN_SIZE`。
-- 若 `cappedNotional < rawNotional`，记告警 `LEVERAGE_CLAMPED`（说明仓位阶梯已被杠杆上限压制，这是本策略最主要的风险信号之一）。
+**为什么加仓必须落在杠杆上（自洽性推导）**
+
+初始权益 10,000 = 基础保证金 10,000，保证金占用已达权益的 100%，**不存在可用于"追加保证金"的剩余权益**；若无外部入金，"10,000 → 15,000 → 20,000 保证金"在数学上无法成立。因此"仓位 +50%"只能通过**放大名义敞口**实现，即杠杆 3x → 4.5x → 6x。附带效果是：
+
+- 目标收益 7% 是**对保证金**计的固定金额（如 700 USDT），杠杆越高，需要的价格波动越小 ⇒ 加仓确实"让达标更容易"，与用户"连败后加仓冲目标"的意图一致；
+- 代价是强平距离同步压缩（见下表），这正是 `leverageCap=30` 与强平距离监控必须存在的原因。
+
+**阶梯与风险对照表（设权益恒为 10,000、逐仓、忽略维持保证金）**
+
+| 连续未达标笔数 | mult | 杠杆 L | 目标保证金 | 实际占用* | 名义敞口 | 强平距离 | 达标所需有利波动 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0–3 | 1.0 | 3.0x | 10,000 | 10,000 | 30,000 | ~33% | ≈2.43% |
+| 4–7 | 1.5 | 4.5x | 15,000 | 10,000 | 45,000 | ~22% | ≈1.66% |
+| 8–11 | 2.0 | 6.0x | 20,000 | 10,000 | 60,000 | ~16.7% | ≈1.27% |
+| 12–15 | 2.5 | 7.5x | 25,000 | 10,000 | 75,000 | ~13.3% | ≈1.03% |
+| 16–19 | 3.0 | 9.0x | 30,000 | 10,000 | 90,000 | ~11.1% | ≈0.88% |
+| ≥72 | 10.0 | 30.0x | 100,000 | 10,000 | 300,000 | ~3.3% | ≈0.33% |
+
+\* 权益未增长时 `M_eff` 被 `marginUsageCap` 截断为 10,000；权益增长后（峰值阶梯）实际占用随之上升。
+
+达标所需波动的计算式：`Δ_min ≈ targetRatio / L + 2×takerFee`（例：3x 时 2.33% + 0.1% ≈ 2.43%）。
+
+> **Q3 已定稿（设计方决策）**：阶梯本身不设人为上限（符合"1万→1.5万→2万…"的省略号语义），但**必须被 30x 杠杆上限硬钳制**，故 `maxMult` 默认 10（= 30 / 3）。同时保留 `maxMult` 参数（建议值 3.0），让风险偏好保守的用户能在 9x 处封顶。
 
 ### 5.4 交易生命周期与达标结算
 
 | 步骤 | 动作 | 落库 |
 | --- | --- | --- |
 | 1 | 信号 K 线收盘，产生 `SignalEvent(barTs, dir, emaFast, emaSlow)` | `signal_event` |
-| 2 | 计算目标持仓（§5.3），生成 `OrderIntent` | `order_intent` |
-| 3 | 风控闸门校验（杠杆/最小量/额度/熔断/冷却） | `risk_check` |
-| 4 | 下单（市价/`net` 模式，反手为单笔差额单） | `exchange_order`（`clOrdId` 幂等） |
+| 2 | 读取权益/峰值权益，计算目标保证金与杠杆（§5.3） | `order_intent` |
+| 3 | 风控闸门校验（杠杆/保证金使用率/最小量/熔断/冷却/强平距离） | `risk_check` |
+| 4 | `setLeverage` → 下单（逐仓、市价；反手为单笔差额单） | `exchange_order`（`clOrdId` 幂等） |
 | 5 | 查单 + 成交回报回填，确认 `filled` | `fill` |
 | 6 | 若为反手：结算旧仓为一笔 trade，判定达标 | `trade` |
-| 7 | 达标 → `failStreak=0`、仓位回基础、`skipRemaining=20` | `trade` + `bot_event` |
-| 8 | 未达标 → `failStreak+=1` | `bot_event` |
+| 7 | 达标 → `failStreak=0`、`mult` 回 1.0、`skipRemaining=20`、空仓 | `trade` + `bot_event` |
+| 8 | 未达标 → `failStreak+=1`，按新 mult 反手 | `bot_event` |
 
-**净收益公式**
+**净收益公式（保证金口径）**
 
 ```text
-grossPnl = (exitPx - entryPx) * qty * side      // side=+1 多 / -1 空
-fee      = entryPx * qty * 0.0005 + exitPx * qty * 0.0005   // taker 0.05%/边
-funding  = Σ 各资金费时点： qty * markPx * rate * sideSign
-netPnl   = grossPnl - fee - funding
-hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
-```
+side       = +1 多 / -1 空
+qty        = contracts * ctVal                       // 标的数量（ETH）
+grossPnl   = (exitPx - entryPx) * qty * side
+fee        = (entryPx * qty + exitPx * qty) * takerFee          // 0.05% / 边
+funding    = Σ 各资金费时点 qty * markPx * rate * sideSign
+netPnl     = grossPnl - fee - funding
+margin     = M_eff                                   // 开仓时实际占用保证金
+hit        = netPnl >= targetRatio * margin          // 默认 7%
 
-> 口径注记：目标 7% 是对**名义价值**计。因双边 taker 已占 0.10%，实际需要约 `7% + 0.10% + 资金费` 的价格朝有利方向波动才可能达标 —— 这在 15m 级别的单笔持仓里属于高门槛，必须通过回测确认达标率（⚠Q4），否则 `failStreak` 会持续累积，仓位阶梯将长期被 30x 上限压制。
+// 等价的价格阈值（便于回测与人工核对）
+requiredMove ≈ targetRatio / L + 2 * takerFee + fundingCost / (margin * L)
+```
 
 ### 5.5 成本与资金费建模
 
 | 项 | 默认 | 说明 |
 | --- | --- | --- |
-| 手续费 | taker 0.05% / 边 | 实盘以 OKX 返回 `fee` 与 `feeCcy` 为准，不回填估算值 |
-| 资金费 | 0.01% / 8h | OKX 每日 00:00 / 08:00 / 16:00 (UTC) 结算；实盘以 `bills` 为准，模拟盘用参数 |
-| 滑点 | 模拟盘可配（默认 0.02%） | 实盘不建模，以真实成交价为准 |
+| 手续费 | taker 0.05% / 边 | 按**名义价值**计；实盘以 OKX 返回 `fee`/`feeCcy` 为准，不用估算值 |
+| 资金费 | 0.01% / 8h | 按**名义价值**计；OKX 每日 00:00 / 08:00 / 16:00 (UTC) 结算；实盘以 `bills` 为准，模拟盘用参数 |
+| 滑点 | 模拟盘 0.02% | 实盘不建模，以真实成交价为准 |
 | 复利 | **不启用** | 利润留存账户，不提取、不重置，仓位仅按 §5.3 阶梯变化 |
 
 ### 5.6 关键边界规则
@@ -274,6 +317,7 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 | 下单成功但查单超时 | 重试查单（指数退避 ×N），期间禁止同向二次下单；仍未知则进入 `HALTED` 并告警 |
 | 网络中断期间的交叉 | 重连后回补 K 线，**仅对最后一根已收盘 K 线判定**，历史错过的交叉不追单（防止补单风暴） |
 | 权益不足以覆盖最小下单量 | 记 `INSUFFICIENT_EQUITY`，暂停并告警 |
+| 估算强平距离 < `liqGuard.minDistancePct` | 按 `liqGuard.action` 处理（默认仅告警） |
 | 强平事件 | 检测到 `liquidation` 类型成交 → 进入 `HALTED`，需人工确认后恢复 |
 | 系统时间漂移 > 1s | 拒绝下单并告警（OKX 签名对时间敏感） |
 
@@ -284,7 +328,7 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 ### 6.1 设计原则
 
 - 页面分三组：**策略** / **仓位与风险** / **执行与成本**。
-- 每项参数：默认值（取 §用户给定基线）、控件类型（下拉 / 数字 / 开关）、可选项、合法区间、简要说明。
+- 每项参数：默认值（取用户给定基线）、控件类型（下拉 / 数字 / 开关）、可选项、合法区间、简要说明。
 - **下拉框用于"枚举型"参数**；连续型参数用数字步进器并给出推荐档位快选。
 - 支持"方案（Profile）"多套保存 / 复制 / 导入导出（JSON），并提供只读的 `默认方案` 作为出厂基线，不可删除、可复制后修改。
 - 运行中修改参数：**下一次信号生效**，不允许中途改当前持仓（当前仓位的目标仅由已有规则驱动）。
@@ -298,32 +342,34 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 | 3 | 快线周期 | `emaFast` | 25 | 数字 | 5 / 9 / 12 / 20 / 25 / 50 | 3–200，且 < `emaSlow` |
 | 4 | 慢线周期 | `emaSlow` | 99 | 数字 | 21 / 50 / 99 / 200 | 10–400，且 > `emaFast` |
 | 5 | 信号成交时机 | `fillTiming` | 下一根开盘 | 下拉 | 下一根开盘（市价） / 信号 K 线收盘价（限价） | 默认市价，符合 taker 成本假设 |
-| 6 | 初始资金 | `initialCapital` | 10,000 USDT | 数字 | — | > 0，仅用于阶梯与统计基准，不实际划转 |
-| 7 | 基础仓位（名义） | `baseNotional` | 10,000 USDT | 数字 | 5,000 / 10,000 / 20,000 | ≥ 交易所最小下单额 |
-| 8 | 单笔目标净收益 | `targetRatio` | 7% | 下拉+自定义 | 3% / 5% / 7% / 10% / 15% | 1%–50% |
-| 9 | 加仓触发笔数 | `addTriggerCount` | 4 笔 | 下拉 | 2 / 3 / 4 / 6 / 8 | 1–20 |
-| 10 | 单次加仓幅度 | `addStepRatio` | 基础仓位的 50% | 下拉 | 25% / 50% / 100% | 10%–200% |
-| 11 | 仓位乘数上限 | `maxMult` | 3.0 | 数字 | 1.5 / 2.0 / 3.0 / 无上限 | 1.0–10.0（⚠Q3） |
-| 12 | 达标后处理 | `onTarget` | 空仓 + 跳过 20 次交叉 | 下拉 | 空仓+跳过 N 次 / 立即反手 / 仅回基础仓位 | ⚠Q2 |
-| 13 | 跳过交叉次数 | `skipCrossCount` | 20 | 数字 | 0 / 5 / 10 / 20 / 50 | 0–200 |
-| 14 | 出场方式 | `exitMode` | 反向交叉平仓并反手 | 下拉（只读，v1 固定） | 反向交叉反手 / 反向交叉平仓不反手 | 无独立止损 |
-| 15 | 独立止损 | `stopLoss` | 关闭 | 开关 | 关闭 / 百分比 / ATR 倍数 | 默认关闭（按用户基线） |
-| 16 | 杠杆上限 | `leverageCap` | 30x | 下拉 | 3x / 5x / 10x / 20x / 30x | 1–30，超出钳制 |
-| 17 | 保证金模式 | `marginMode` | 逐仓 isolated | 下拉 | 逐仓 / 全仓 | 推荐逐仓（⚠Q5） |
-| 18 | 仓位增长步长 | `growthStep` | 每 +10,000 峰值权益 → 基础仓位 +4,000 | 双数字 | 步长组合：10,000/+4,000、10,000/+2,000、20,000/+5,000 | 峰值口径见 §2 |
-| 19 | 资金费（模拟） | `fundingRate8h` | 0.01% / 8h | 数字 | 0 / 0.005% / 0.01% / 0.03% | 仅模拟盘与回测生效 |
-| 20 | 手续费 | `takerFee` | 0.05% / 边 | 数字 | 0.02% / 0.05% / 0.08% | 仅估算；实盘以回报为准 |
-| 21 | 模拟盘滑点 | `simSlippage` | 0.02% | 数字 | 0 / 0.02% / 0.05% / 0.1% | 仅模拟盘 |
-| 22 | 利润处理 | `profitPolicy` | 留存账户 / 不复利提取 / 不重置 | 下拉（只读） | — | 固定 |
-| 23 | 运行环境 | `env` | 模拟盘 | 下拉 | 模拟盘 Demo / 实盘 Live | 切实盘需二次确认 + 生物识别 |
-| 24 | 强平距离保护 | `liqGuard` | 告警（默认不拦截） | 下拉 | 关闭 / 告警 / 降仓 / 拦截 | 距离阈值默认 3%（⚠Q6） |
-| 25 | 权益回撤熔断 | `maxDrawdownStop` | 关闭 | 数字+开关 | 关闭 / 20% / 30% / 50% | 触发 → HALTED |
+| 6 | 初始资金 | `initialCapital` | 10,000 USDT | 数字 | — | > 0；仅作为阶梯与统计基准，不实际划转 |
+| 7 | **基础仓位（保证金）** | `baseMargin` | 10,000 USDT | 数字 | 5,000 / 10,000 / 20,000 | ≥ 交易所最小下单额对应保证金 |
+| 8 | **基础杠杆** | `leverage0` | 3.0x | 下拉 | 1x / 2x / 3x / 5x / 10x | 1–30（且 ≤ `leverageCap`） |
+| 9 | 单笔目标净收益 | `targetRatio` | 7%（对保证金计） | 下拉+自定义 | 3% / 5% / 7% / 10% / 15% | 1%–50% |
+| 10 | 加仓触发笔数 | `addTriggerCount` | 4 笔 | 下拉 | 2 / 3 / 4 / 6 / 8 | 1–20 |
+| 11 | 单次加仓幅度 | `addStepRatio` | 基础仓位的 50% | 下拉 | 25% / 50% / 100% | 10%–200% |
+| 12 | 仓位乘数上限 | `maxMult` | 10.0（= 30/3 的自然上限） | 数字 | 1.5 / 2.0 / 3.0 / 10.0 | 1.0–10.0；`L = leverage0×mult ≤ 30` |
+| 13 | 达标后处理 | `onTarget` | 空仓 + 跳过 20 次交叉 | 下拉 | 空仓+跳过 N 次（默认） / 立即反手 / 仅回基础仓位 | 已定稿见 §5.2 |
+| 14 | 跳过交叉次数 | `skipCrossCount` | 20 | 数字 | 0 / 5 / 10 / 20 / 50 | 0–200 |
+| 15 | 出场方式 | `exitMode` | 反向交叉平仓并反手 | 下拉（只读，v1 固定） | 反向交叉反手 / 反向交叉平仓不反手 | 无独立止损 |
+| 16 | 独立止损 | `stopLoss` | 关闭 | 开关 | 关闭 / 百分比 / ATR 倍数 | 默认关闭（按用户基线） |
+| 17 | 杠杆上限 | `leverageCap` | 30x | 下拉 | 3x / 5x / 10x / 20x / 30x | 1–30，超出钳制 |
+| 18 | 保证金使用率上限 | `marginUsageCap` | 100% | 下拉 | 60% / 80% / 100% | 10%–100%；满仓=无缓冲 |
+| 19 | 保证金模式 | `marginMode` | 逐仓 isolated | 下拉 | 逐仓 / 全仓 | 逐仓使"保证金占用"可核对（推荐） |
+| 20 | 仓位增长步长 | `growthStep` | 每 +10,000 峰值权益 → 基础保证金 +4,000 | 双数字 | 10,000/+4,000、10,000/+2,000、20,000/+5,000 | 峰值口径见 §2 |
+| 21 | 资金费（模拟） | `fundingRate8h` | 0.01% / 8h | 数字 | 0 / 0.005% / 0.01% / 0.03% | 仅模拟盘与回测生效 |
+| 22 | 手续费 | `takerFee` | 0.05% / 边 | 数字 | 0.02% / 0.05% / 0.08% | 仅估算；实盘以回报为准 |
+| 23 | 模拟盘滑点 | `simSlippage` | 0.02% | 数字 | 0 / 0.02% / 0.05% / 0.1% | 仅模拟盘 |
+| 24 | 利润处理 | `profitPolicy` | 留存账户 / 不复利提取 / 不重置 | 下拉（只读） | — | 固定 |
+| 25 | 运行环境 | `env` | 模拟盘 | 下拉 | 模拟盘 Demo / 实盘 Live | 切实盘需二次确认 + 生物识别 |
+| 26 | 强平距离保护 | `liqGuard` | 告警（默认不拦截） | 下拉 | 关闭 / 告警 / 降仓 / 拦截 | 阈值默认 3% |
+| 27 | 权益回撤熔断 | `maxDrawdownStop` | 关闭 | 数字+开关 | 关闭 / 20% / 30% / 50% | 触发 → HALTED |
 
 ### 6.3 参数面板交互要求
 
-- 修改任何参数后，页面底部显示"**生效时机：下一根 K 线**"，避免误解为立即改变当前仓位。
-- `emaFast >= emaSlow`、`targetRatio` 越界等非法组合：就地报错，禁止保存。
-- 提供"**建议值校验**"提示（非阻塞）：例如 `targetRatio=7%` 且 `maxMult=3` 且 `leverageCap=30` 时提示"高杠杆 + 高目标 + 无止损，回撤风险显著"。
+- 修改参数后，页面底部显示"**生效时机：下一根 K 线**"，避免误解为立即改变当前仓位。
+- `emaFast >= emaSlow`、`leverage0 > leverageCap`、`targetRatio` 越界等非法组合：就地报错，禁止保存。
+- 提供"**风险实时预览**"：根据当前参数即时显示"当前杠杆 / 名义敞口 / 强平距离 / 达标所需价格波动"（直接用 §5.3 对照表的公式），让用户改参前就看见后果。
 - 参数变更全部写入 `param_change_log`（含时间、旧值、新值、来源设备）。
 
 ---
@@ -334,13 +380,13 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 
 | ID | 功能 | 优先级 |
 | --- | --- | --- |
-| FR-01 | 方案与参数管理（默认方案 + 自定义方案 + JSON 导入导出） | P0 |
+| FR-01 | 方案与参数管理（默认方案 + 自定义方案 + JSON 导入导出 + 风险预览） | P0 |
 | FR-02 | OKX 连接与密钥管理（实盘/模拟盘隔离） | P0 |
 | FR-03 | 行情订阅、K 线完整性校验与预热 | P0 |
 | FR-04 | 信号计算与状态机推进 | P0 |
-| FR-05 | 下单执行与幂等成交确认 | P0 |
-| FR-06 | 持仓/权益对账 | P0 |
-| FR-07 | 仓位管理器（加仓阶梯 / 基础仓位增长 / 杠杆钳制 / 跳过计数） | P0 |
+| FR-05 | 下单执行（含 setLeverage）与幂等成交确认 | P0 |
+| FR-06 | 持仓/权益对账（含保证金占用核对） | P0 |
+| FR-07 | 仓位管理器（加仓阶梯 / 峰值阶梯 / 杠杆钳制 / 跳过计数） | P0 |
 | FR-08 | 交易记录与达标判定 | P0 |
 | FR-09 | 后台常驻、开机自启、崩溃自愈 | P0 |
 | FR-10 | 运行看板 | P0 |
@@ -368,14 +414,19 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 
 **FR-05 执行与幂等**
 
+- 每次开仓/反手前先 `setLeverage`（L 每次可能不同），再下单；`setLeverage` 失败则放弃本次信号并告警（不做"按旧杠杆下单"的静默降级）。
 - `clOrdId` 规则：`{profileShortId}-{barTsSec}-{seq}`，长度 ≤ 32 且仅字母数字，保证重试不变（同一次意图复用同一 ID）。
 - 下单后立即 `GET /trade/order` 确认；未成交则轮询至终态（`filled` / `canceled` / `live→超时处理`）。
 - 同一 `signal_event` 对应的 `order_intent` 唯一索引，从数据库层面阻断重复下单。
 - 反手实现：`net`（单向持仓）模式下下一笔差额单；若为 `long_short` 双向模式，则先 `reduceOnly` 平旧仓再开新仓（v1 默认单向持仓）。
 
+**FR-06 对账**
+
+除持仓方向/数量外，必须核对 **保证金占用**（`/account/positions` 的 `margin`/`imr`）与本地 `M_eff` 的偏差；偏差 > 5% 记 `MARGIN_MISMATCH` 告警（通常意味着被手动调整杠杆或部分成交）。
+
 **FR-09 后台常驻（Android）**
 
-- 启动即创建前台服务（`dataSync` 类型）+ 常驻通知（显示：当前方向、持仓名义、权益、最后信号时间、连接状态、暂停按钮）。
+- 启动即创建前台服务（`dataSync` 类型）+ 常驻通知（显示：当前方向、杠杆、名义敞口、权益、最后信号时间、连接状态、暂停按钮）。
 - 获取 `WAKE_LOCK` 仅在"信号待执行窗口"（收盘前后 60s）短时持有，避免持续耗电。
 - 请求忽略电池优化（`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`），并在设置页提供引导。
 - 看护：`WorkManager` 周期任务（15min）检查引擎心跳；心跳超 5min → 拉起服务并告警。
@@ -384,7 +435,7 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 
 **FR-10 看板**
 
-必须一屏可见：运行状态灯、环境标识（模拟/实盘）、交易对与周期、当前方向与名义价值/杠杆、开仓价与浮动盈亏、权益与峰值权益、当前基础仓位与乘数、`failStreak`、`skipRemaining`、下一次信号判定时间（倒计时）、最近 5 笔交易、权益曲线（日/全周期）、连接延迟。
+必须一屏可见：运行状态灯、环境标识（模拟/实盘）、交易对与周期、当前方向、**杠杆 L**、**保证金占用/使用率**、名义敞口、开仓价与浮动盈亏、权益与峰值权益、当前基础保证金与乘数 mult、`failStreak`、`skipRemaining`、**估算强平距离**、下一次信号判定时间（倒计时）、最近 5 笔交易、权益曲线（日/全周期）、连接延迟。
 
 **FR-14 控制类操作**
 
@@ -408,7 +459,7 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 | 网络 | 弱网自动重连（指数退避 1s→30s 封顶），重连后强制对账一次 |
 | 数据 | 明细保留 ≥ 90 天，聚合指标永久保留；导出 CSV/JSON |
 | 安全 | 密钥 Keystore 加密 + 生物识别解锁；本地库 SQLCipher；日志脱敏；API Key 无提现权限 + 云端口 IP 白名单 |
-| 可观测 | 结构化日志（含 `traceId=barTs`）+ 关键指标（信号数、下单数、失败数、权益、回撤、延迟） |
+| 可观测 | 结构化日志（含 `traceId=barTs`）+ 关键指标（信号数、下单数、失败数、权益、回撤、杠杆、延迟） |
 | 合规 | 首启强制风险揭示（合约 + 高杠杆 + 无止损策略特性）；不做收益承诺；用户自担风险 |
 
 ---
@@ -421,12 +472,12 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 | `run_session` | id, profile_id, host(phone/cloud), started_at, ended_at, stop_reason | 运行会话 |
 | `candle` | inst_id, bar_ts, o,h,l,c,vol, confirm | 主键 (inst_id, bar_ts) |
 | `signal_event` | id, session_id, bar_ts, dir, ema_fast, ema_slow, action(trade/skip/cooldown) | 唯一 (session_id, bar_ts) |
-| `order_intent` | id, session_id, signal_id, target_notional, contracts, lever, cl_ord_id | 唯一 signal_id |
+| `order_intent` | id, session_id, signal_id, mult, target_margin, eff_margin, lever, notional, contracts, cl_ord_id | 唯一 signal_id |
 | `exchange_order` | ord_id, cl_ord_id, state, side, pos_side, sz, px_avg, fee, ts | 交易所镜像 |
 | `fill` | trade_id, ord_id, px, sz, fee, fee_ccy, ts, exec_type | 成交明细 |
-| `trade` | id, session_id, dir, entry_ts, exit_ts, entry_px, exit_px, qty, notional, gross, fee, funding, net, target_hit | 笔级结算 |
-| `position_state` | session_id, dir, contracts, entry_px, notional, lever, opened_at | 当前仓快照 |
-| `equity_snapshot` | session_id, bar_ts, equity, peak_equity, unrealized | 每根 K 线 |
+| `trade` | id, session_id, dir, entry_ts, exit_ts, entry_px, exit_px, qty, notional, margin, lever, gross, fee, funding, net, target_hit | 笔级结算 |
+| `position_state` | session_id, dir, contracts, entry_px, notional, margin, lever, liq_px, opened_at | 当前仓快照 |
+| `equity_snapshot` | session_id, bar_ts, equity, peak_equity, unrealized, margin_used | 每根 K 线 |
 | `bot_event` | id, session_id, type, payload_json, ts | append-only 事件日志 |
 | `param_change_log` | id, profile_id, key, old, new, source, ts | 参数变更审计 |
 | `alarm` | id, level, code, message, acked | 告警 |
@@ -441,11 +492,12 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 | --- | --- |
 | 时钟 | `GET /api/v5/public/time` |
 | 合约规格 | `GET /api/v5/public/instruments?instType=SWAP&instId=ETH-USDT-SWAP`（`ctVal/lotSz/minSz/tickSz`） |
+| 杠杆档位 | `GET /api/v5/account/leverage-info`（确认 L 的精度与可用档位） |
 | K 线 | `GET /api/v5/market/candles`；WS `business` 频道 `candle15m` |
 | 余额 | `GET /api/v5/account/balance?ccy=USDT` |
-| 持仓 | `GET /api/v5/account/positions?instId=...` |
-| 杠杆 | `POST /api/v5/account/set-leverage` |
-| 下单 | `POST /api/v5/trade/order`（`tdMode=isolated`，`type=market`，`side`+`posSide`） |
+| 持仓 | `GET /api/v5/account/positions?instId=...`（含 `margin`、`liqPx`） |
+| 设杠杆 | `POST /api/v5/account/set-leverage`（`mgnMode=isolated`，每次开仓前调用） |
+| 下单 | `POST /api/v5/trade/order`（`tdMode=isolated`，`type=market`） |
 | 查单 | `GET /api/v5/trade/order?instId=&clOrdId=` |
 | 成交 | `GET /api/v5/trade/fills`；WS `private` 频道 `orders`/`positions` |
 | 资金费/账单 | `GET /api/v5/account/bills`（筛 `funding_fee`）、`GET /api/v5/public/funding-rate` |
@@ -455,7 +507,7 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 1. **签名**：`OK-ACCESS-SIGN = base64(HMAC_SHA256(secret, timestamp + method + requestPath + body))`；`timestamp` 为 ISO8601 毫秒 UTC。
 2. **限频**：按接口分桶计数（下单类限频最严），超限前主动排队；被 `50011` 拒绝则退避重试。
 3. **模拟盘**：全部请求加 `x-simulated-trading: 1`，且需使用 Demo 环境创建的 Key（两套 Key 不可互通）。
-4. **不硬编码**合约精度参数，启动时读 `instruments` 并缓存（每日刷新）。
+4. **不硬编码**合约精度参数，启动时读 `instruments` 并缓存（每日刷新）；杠杆精度读 `leverage-info`。
 5. **单向持仓（net）** 为默认；若账户为双向模式，UI 直接提示并要求切换，不做隐式兼容。
 
 ---
@@ -477,13 +529,13 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 
 ## 十二、安全与风控
 
-1. **密钥最小权限**：仅"读取 + 交易"；云端额外绑定固定出口 IP；密钥泄露场景的损失上限 = 账户可用权益（故建议使用**独立子账户 + 仅放入策略资金**）。
-2. **杠杆钳制**：任何情况下 `名义/权益 > leverageCap` 都不下单，改为缩减名义价值并告警。
-3. **强平距离监控**：估算 `liqPx` 距离，低于阈值按 `liqGuard` 处理（默认仅告警）。
+1. **密钥最小权限**：仅"读取 + 交易"；云端额外绑定固定出口 IP；建议使用**独立子账户**并只放入策略资金（损失上限 = 该子账户权益）。
+2. **双重钳制**：`L ≤ leverageCap(30)` 且 `M_eff ≤ equity × marginUsageCap`；任一被触发都必须落库并告警，禁止静默。
+3. **强平距离监控**：`estLiqDist ≈ 1/L − mmr`；低于阈值（默认 3%）按 `liqGuard.action` 处理。高 mult 档位（L≥9x）时该距离已与单根 15m 的极端波动同量级，必须重点告警。
 4. **熔断**：权益回撤超阈值 / 连续下单失败 ≥ 5 次 / 强平事件 / 时间漂移 > 1s → `HALTED`，需人工恢复。
 5. **双开防护**：`runSession` 全局唯一 + 云端选主锁 + 下单前校验会话有效性。
-6. **误操作防护**：实盘切换、平仓、改杠杆上限需生物识别；关键操作全量审计。
-7. **风险揭示**：本策略**无独立止损 + 反手 + 最高 30x 杠杆**，极端行情存在强平风险；需求文档与产品内均须明示。
+6. **误操作防护**：实盘切换、平仓、改 `leverageCap`/`marginUsageCap` 需生物识别；关键操作全量审计。
+7. **风险揭示**：本策略**无独立止损 + 反向交叉反手 + 加仓即提杠杆（最高 30x）**，连败阶梯会把强平距离压到 ~3%，极端行情存在全额亏损风险；需求文档与产品内均须明示。
 
 ---
 
@@ -492,12 +544,14 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 | 异常 | 检测 | 处理 | 用户可见 |
 | --- | --- | --- | --- |
 | WS 断连 | ping 超时 20s | 指数退避重连，重连后补缺口 + 对账 | 看板连接状态变黄 |
+| `setLeverage` 失败 | 返回码 | 放弃本次信号并告警（不降级下单） | 告警详情含 OKX 原始错误 |
 | 下单被拒（余额/杠杆/精度） | 返回码 | 记录原始码；精度类自动纠正后重试 1 次，其余直接告警 | 告警详情含 OKX 原始错误 |
 | 查单超时 | 3 次重试失败 | 进入 HALTED，禁止新单，等待人工核对 | 红色横幅 |
+| 保证金占用与本地偏差 > 5% | 对账 | 以交易所为准，重算 `M_eff` | 告警 |
 | 设备重启/强杀 | 启动检测 | 快照恢复 + 对账 + 仅对最新 K 线判定 | 恢复通知 |
 | 网络长时间中断 | > 5min | 保持状态，不补历史交叉 | 告警 |
 | 权益不足最小下单 | 下单前校验 | 跳过信号并告警 | 告警 |
-| 手动在 App 外改仓 | 对账发现不一致 | 以交易所为准，重算状态，记 `MANUAL_INTERVENTION` | 告警 |
+| 手动在 App 外改仓/改杠杆 | 对账发现不一致 | 以交易所为准，重算状态，记 `MANUAL_INTERVENTION` | 告警 |
 | 被强平 | 成交类型检测 | HALTED + 强提醒 | 强提醒 |
 | 系统时间漂移 | 启动/每小时 | 拒绝下单 + 告警 | 红色横幅 |
 
@@ -505,14 +559,14 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 
 ## 十四、可观测性与告警
 
-**核心指标**：信号数/成交数/失败数、达标笔数占比、`failStreak`、当前乘数、当前杠杆、权益与峰值权益、最大回撤、单笔净收益分布、信号→成交延迟、日均运行时长、强平距离百分比。
+**核心指标**：信号数/成交数/失败数、达标笔数占比、`failStreak`、当前 mult、当前杠杆 L、保证金使用率、权益与峰值权益、最大回撤、单笔净收益分布、信号→成交延迟、日均运行时长、强平距离百分比。
 
 **告警分级**
 
 | 级别 | 触发示例 | 通道 |
 | --- | --- | --- |
-| P0 | 强平、连续下单失败、服务被杀、双开冲突 | 本地通知 + Webhook + 强提醒 |
-| P1 | 断线 > 5min、杠杆被钳制、跳过信号、权益回撤超阈值 | 本地通知 + Webhook |
+| P0 | 强平、连续下单失败、服务被杀、双开冲突、`L` 触及 30x | 本地通知 + Webhook + 强提醒 |
+| P1 | 断线 > 5min、`LEVERAGE_CLAMPED`/`MARGIN_CLAMPED`、跳过信号、权益回撤超阈值、强平距离 < 3% | 本地通知 + Webhook |
 | P2 | 预热完成、参数变更、达标结算 | 站内消息 |
 
 ---
@@ -523,23 +577,25 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 
 | 用例 | 输入 | 期望 |
 | --- | --- | --- |
-| 金叉开多 | 上根 fast≤slow，本根 fast>slow | 目标方向 long，名义 = base×mult 或杠杆钳制值 |
+| 金叉开多 | 上根 fast≤slow，本根 fast>slow | 方向 long；`N = M_eff × L`，`L = 3` |
 | 相等不算交叉 | 本根 fast==slow | 无信号 |
-| 加仓阶梯 | failStreak = 0/3/4/7/8 | mult = 1.0/1.0/1.5/1.5/2.0 |
+| 加仓阶梯（杠杆） | failStreak = 0/3/4/7/8/16 | mult = 1.0/1.0/1.5/1.5/2.0/3.0；L = 3/3/4.5/4.5/6/9 |
+| 杠杆钳制 | mult = 12（leverage0=3） | L = 30，记 `LEVERAGE_CLAMPED` |
+| 保证金截断 | M_target = 15,000，equity = 10,000，cap=100% | M_eff = 10,000，记 `MARGIN_CLAMPED` |
 | 达标重置 | 达标成交 | failStreak=0、mult 回 1.0、skipRemaining=20 |
 | 跳过计数 | skipRemaining=20，连续 20 次交叉 | 前 20 次均跳过，第 21 次才下单 |
-| 基础仓位增长 | peakEquity = 10,000/19,999/20,000/30,000 | base = 10,000/10,000/14,000/18,000 |
-| 杠杆钳制 | base×mult = 40,000，equity = 1,000 | notional 缩至 30,000，记 `LEVERAGE_CLAMPED` |
-| 精度取整 | notional 小于一个 `lotSz` 对应金额 | 跳过信号 + 告警 |
-| 净收益达标判定 | 含双边手续费与资金费 | 与手算一致（误差 < 1e-8） |
+| 基础保证金增长 | peakEquity = 10,000/19,999/20,000/30,000 | baseMargin = 10,000/10,000/14,000/18,000 |
+| 精度取整 | N 小于一个 `lotSz` 对应金额 | 跳过信号 + 告警 |
+| 净收益达标判定 | 含双边手续费与资金费 | 与手算一致（误差 < 1e-8）；`Δ_min` 与 §5.3 公式一致（3x→2.43%） |
 
 ### 15.2 集成 / 现场验收
 
 1. **EMA 一致性**：同一段历史 K 线，本地 EMA 与 TradingView 导出值逐根比对，相对误差 < 1e-6，100% 通过。
 2. **模拟盘长跑**：OKX Demo 连续运行 ≥ 72h，信号数 = 下单意图数（无漏单、无重单），日志可完整回放。
-3. **鲁棒性**：强杀进程 ×20、飞行模式 ×10、重启设备 ×5，恢复后持仓与交易所一致，重复下单 = 0。
-4. **后台存活**：锁屏 + 后台 24h，前台服务不被系统杀死；耗电实测记录。
-5. **回测报告**：用 2023-01-01 至今天（15m）数据回放，输出：总收益、达标率、最大回撤、平均持仓时长、强平次数、加仓触发次数、杠杆被钳制次数。
+3. **杠杆链路**：每次开仓前 `setLeverage` 生效，实测 `positions.margin` 与 `M_eff` 偏差 < 5%。
+4. **鲁棒性**：强杀进程 ×20、飞行模式 ×10、重启设备 ×5，恢复后持仓与交易所一致，重复下单 = 0。
+5. **后台存活**：锁屏 + 后台 24h，前台服务不被系统杀死；耗电实测记录。
+6. **回测报告**：用 2023-01-01 至今天（15m）数据回放，输出：总收益、达标率、最大回撤、平均持仓时长、强平次数、各 mult 档位停留时长、`LEVERAGE_CLAMPED`/`MARGIN_CLAMPED` 次数。
 
 ### 15.3 交付物
 
@@ -551,30 +607,37 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 
 | 里程碑 | 交付内容 | 通过标准 |
 | --- | --- | --- |
-| M1 策略核心 | `strategy_core` 纯逻辑包 + 单元测试 + 本地回测器 | §15.1 全绿，EMA 一致性通过 |
-| M2 交易所对接 | `okx_adapter`（REST/WS/签名/限频）+ 模拟盘下单闭环 | Demo 环境可自动开平仓 |
-| M3 移动端 MVP | 参数页 + 看板 + 前台服务 + 告警 + 交易明细 | 模拟盘 72h 长跑通过 |
+| M1 策略核心 | `strategy_core` 纯逻辑包 + 单元测试 + 本地回测器 | §15.1 全绿，EMA 一致性通过，回测达标率产出 |
+| M2 交易所对接 | `okx_adapter`（REST/WS/签名/限频/setLeverage）+ 模拟盘下单闭环 | Demo 环境可自动开平仓，保证金占用核对通过 |
+| M3 移动端 MVP | 参数页 + 风险预览 + 看板 + 前台服务 + 告警 + 交易明细 | 模拟盘 72h 长跑通过 |
 | M4 实盘灰度 | 实盘切换闸门、生物识别、风控熔断、审计导出 | 小资金实盘跑通，对账无误 |
 | M5 云端迁移 | Docker 镜像 + Postgres + Redis 选主 + Web 看板 | 手机↔云端可无缝接管 |
 
 ---
 
-## 十七、待确认事项（需产品/用户决策）
+## 十七、决策记录与遗留问题
 
-| 编号 | 问题 | 当前假设 | 影响 |
+### 17.1 已决策（本期定稿）
+
+| 编号 | 问题 | 结论 | 影响 |
 | --- | --- | --- | --- |
-| Q1 | "基础仓位 10,000 USDT"是**名义价值**还是**保证金**？ | 名义价值 | 若为保证金，则 3x 下名义 30,000，7% 目标实际为名义的 2.3%，仓位阶梯与大额杠杆钳制的触发频率完全不同 |
-| Q2 | "达标后仓位回基础值，空仓跳过 20 次交叉"是否意味着**达标后不反手、直接空仓**？ | 是（空仓 + 跳过 20 次交叉） | 决定状态机 COOLDOWN 分支 |
-| Q3 | 加仓阶梯是否设上限？ | 乘数 ≤ 3.0（即最多到 3 倍基础仓位） | 无上限时，长期不达标会迅速打到 30x 杠杆上限 |
-| Q4 | 7% 净收益目标在 15m 交叉持仓周期内的实际达标率需回测验证 | 待回测 | 若达标率极低，`failStreak` 长期累积 → 长期满杠杆运行，风险显著 |
-| Q5 | 保证金模式用逐仓还是全仓？ | 逐仓 | 全仓下单一仓位风险敞口覆盖整个账户 |
-| Q6 | 是否允许"强平距离保护"实际拦截/降仓？ | 默认仅告警 | 与"无独立止损"原则的边界 |
-| Q7 | 是否需要多交易对并行、以及独立子账户 | v1 单交易对单实例；建议独立子账户 | 权益口径与互斥锁设计 |
-| Q8 | 资金费在"净收益"中按实际账单还是理论值 | 实盘用 `bills`，模拟用参数 | 影响达标判定精度 |
+| D1 | "基础仓位 10,000 USDT"是名义价值还是保证金 | **保证金**（用户确认） | 目标 7% 为"保证金的 7%"，达标所需价格波动从 7.1% 降至 3x 下约 2.43% |
+| D2 | "达标后仓位回基础值，空仓跳过 20 次交叉" | **达标即平仓空仓 + 跳过 20 次交叉事件**，不反手 | 状态机 COOLDOWN 分支；避免高杠杆刚获利立刻反手吐回 |
+| D3 | 加仓阶梯是否有上限 | 阶梯不设人为上限，但**被 `L ≤ 30x` 硬钳制**；`maxMult` 默认 10（=30/3），保守可设 3 | 最高档 L=30，强平距离约 3.3% |
+
+### 17.2 遗留问题（不影响开发启动，可在回测后定）
+
+| 编号 | 问题 | 当前处理 | 影响 |
+| --- | --- | --- | --- |
+| O1 | 7% 净收益目标的实际达标率 | 待 M1 回测产出 | 达标率过低会使 `failStreak` 长期累积，长期运行在高杠杆档位 |
+| O2 | `liqGuard` 是否从"告警"升级为"降仓/拦截" | 默认仅告警（尊重"无独立止损"原则） | 升级为"降仓"可显著降低爆仓概率，但会偏离用户原始设定 |
+| O3 | 是否需要多交易对并行与独立子账户 | v1 单交易对单实例；**强建议独立子账户** | 权益口径与互斥锁设计 |
+| O4 | 资金费在"净收益"中按实际账单还是理论值 | 实盘用 `bills`，模拟用参数 | 影响达标判定精度（8h 计一次，持有越久影响越大） |
+| O5 | 基础杠杆 `leverage0` 的取值（默认 3x） | 3x 为设计方建议值：达标需 2.43% 波动，强平距离 33% | `leverage0` 越大，`maxMult` 有效范围越小（30/leverage0） |
 
 ---
 
-## 附录 A：默认方案参数（可直接作为出厂 JSON）
+## 附录 A：默认方案参数（出厂 JSON）
 
 ```json
 {
@@ -587,19 +650,21 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
   "fillTiming": "next_bar_open",
   "env": "demo",
   "initialCapital": 10000,
-  "baseNotional": 10000,
+  "baseMargin": 10000,
+  "leverage0": 3.0,
   "targetRatio": 0.07,
   "addTriggerCount": 4,
   "addStepRatio": 0.5,
-  "maxMult": 3.0,
+  "maxMult": 10.0,
   "onTarget": "flat_and_skip",
   "skipCrossCount": 20,
   "exitMode": "reverse_cross_flip",
   "stopLoss": { "enabled": false, "type": "percent", "value": 0 },
   "leverageCap": 30,
+  "marginUsageCap": 1.0,
   "marginMode": "isolated",
   "positionMode": "net",
-  "growthStep": { "equityStep": 10000, "baseNotionalStep": 4000 },
+  "growthStep": { "equityStep": 10000, "baseMarginStep": 4000 },
   "cost": { "takerFee": 0.0005, "fundingRate8h": 0.0001, "simSlippage": 0.0002 },
   "profitPolicy": "retain_no_compound_no_reset",
   "liqGuard": { "action": "alert", "minDistancePct": 0.03 },
@@ -610,7 +675,7 @@ hit      = netPnl >= targetRatio * entryNotional            // 默认 0.07
 ## 附录 B：单根 K 线的决策伪代码
 
 ```python
-def on_bar_closed(state, bar):
+def on_bar_closed(state, bar, equity, peak_equity):
     state.candles.append(bar)                      # 仅 confirm 的 K 线
     if len(state.candles) < state.warmup_bars:
         return state, None                         # 预热中
@@ -620,9 +685,9 @@ def on_bar_closed(state, bar):
     state.last_fast, state.last_slow = fast, slow
     intent = None
 
-    # 1) 结算与反手/空仓
+    # 1) 结算：达标 → 空仓 + 跳过；未达标 → 反手
     if state.pos != FLAT and cross in (LONG, SHORT) and cross != state.pos:
-        trade = settle(state.pos)                  # 计算 netPnl / target_hit
+        trade = settle(state.pos)                  # 含手续费/资金费，按 margin 判定达标
         state.trades.append(trade)
         if trade.target_hit:
             state.fail_streak = 0
@@ -639,9 +704,9 @@ def on_bar_closed(state, bar):
         elif cross in (LONG, SHORT):
             intent = OrderIntent(target_dir=cross, reason="open")
 
-    # 3) 出仓前统一走仓位计算
+    # 3) 统一走仓位计算（§5.3：mult → baseMargin → M_eff → L → N → contracts）
     if intent and not intent.close_only:
-        intent.apply(sizing(state))                # §5.3 名义/张数/杠杆
+        intent.apply(sizing(state, equity, peak_equity))
     return state, intent
 ```
 
@@ -651,7 +716,7 @@ def on_bar_closed(state, bar):
 repo/
 ├─ apps/mobile/                 # Flutter App（Android 前台服务 / iOS 监控端 / Web 看板复用）
 ├─ packages/strategy_core/      # 纯 Dart：EMA、状态机、仓位计算、达标判定（零 Flutter 依赖）
-├─ packages/okx_adapter/        # REST/WS、签名、限频、模拟盘 header、错误码映射
+├─ packages/okx_adapter/        # REST/WS、签名、限频、setLeverage、模拟盘 header、错误码映射
 ├─ packages/persistence/        # Drift(SQLite) 与 Postgres 双实现（同一接口）
 ├─ services/cloud_runner/       # Dart AOT 常驻进程 + /healthz + /metrics
 ├─ tools/backtest/              # 历史回放 + 报告生成
